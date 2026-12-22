@@ -680,6 +680,7 @@ struct Filter {
     match_path: bool,
     whole_word: bool,
     exts: Vec<String>,
+    root: Option<Regex>,
     all_of: Vec<String>,
     any_of: Vec<String>,
     none_of: Vec<String>,
@@ -697,6 +698,11 @@ impl Filter {
 
     // Cheap, allocation-free predicate (no filesystem access).
     fn cheap_pass(&self, e: &Ev) -> bool {
+        if let Some(root) = &self.root {
+            if !root.is_match(e.full) {
+                return false;
+            }
+        }
         for ex in &self.excludes {
             if ci_contains(e.full, ex) {
                 return false;
@@ -830,6 +836,39 @@ fn parse_date(s: &str) -> Option<i64> {
     None
 }
 
+#[cfg(test)]
+mod root_tests {
+    use super::*;
+
+    fn matches(req: Value, path: &str) -> bool {
+        let (filter, _, _) = filter_from_value(&req).unwrap();
+        filter.cheap_pass(&Ev { full: path, is_dir: false, size: 0, mtime: 0 })
+    }
+
+    #[test]
+    fn root_stops_at_a_directory_boundary() {
+        let req = json!({"root": "C:/work/app.v1"});
+        assert!(matches(req.clone(), r"c:\Work\App.v1\main.rs"));
+        assert!(!matches(req.clone(), r"C:\work\app.v1-old\main.rs"));
+        assert!(!matches(req, r"C:\work\appXv1\main.rs"));
+    }
+
+    #[test]
+    fn empty_path_does_not_expand_to_the_entire_index() {
+        assert!(filter_from_value(&json!({"root": "/"})).is_err());
+        assert!(filter_from_value(&json!({"root": ["C:/one", ""]})).is_err());
+    }
+
+    #[test]
+    fn repeated_roots_accept_either_tree_and_still_apply_terms() {
+        let req = json!({"root": ["C:/one/", "D:/two"], "all_of": ["src"], "whole_word": true});
+        assert!(matches(req.clone(), r"C:\one\src\a.rs"));
+        assert!(matches(req.clone(), r"D:\two\src\b.rs"));
+        assert!(!matches(req.clone(), r"D:\two\docs\b.rs"));
+        assert!(!matches(req, r"D:\three\src\b.rs"));
+    }
+}
+
 // Build a Filter + (limit, offset) from a JSON request object (shared by CLI,
 // serve and MCP).
 fn filter_from_value(v: &Value) -> Result<(Filter, usize, usize), String> {
@@ -869,18 +908,31 @@ fn filter_from_value(v: &Value) -> Result<(Filter, usize, usize), String> {
         .and_then(|x| x.as_str())
         .and_then(parse_date)
         .or_else(|| v.get("modified_after").and_then(|n| n.as_i64()));
-    let mut all_of = str_array(v, "all_of");
-    match v.get("root") {
-        Some(Value::String(s)) => all_of.push(s.to_lowercase().replace('/', "\\")),
-        Some(Value::Array(a)) => {
-            for x in a {
-                if let Some(s) = x.as_str() {
-                    all_of.push(s.to_lowercase().replace('/', "\\"));
-                }
-            }
+    // Repeated --root flags select alternative directory trees. Keep them
+    // independent of all_of and whole_word, which apply to search terms.
+    let roots = match v.get("root") {
+        Some(Value::Array(a)) => a.as_slice(),
+        Some(Value::Null) | None => &[],
+        Some(value) => std::slice::from_ref(value),
+    };
+    let mut paths = Vec::new();
+    for value in roots {
+        let path = normalize_root(value.as_str().ok_or("expected a directory path for root")?);
+        if path.is_empty() {
+            return Err("root must include a directory or drive".into());
         }
-        _ => {}
+        paths.push(regex::escape(&path));
     }
+    let root = if paths.is_empty() {
+        None
+    } else {
+        let pattern = format!(r"^(?:{})(?:\\|$)", paths.join("|"));
+        let re = RegexBuilder::new(&pattern)
+            .case_insensitive(true)
+            .build()
+            .map_err(|e| e.to_string())?;
+        Some(re)
+    };
 
     Ok((
         Filter {
@@ -888,7 +940,8 @@ fn filter_from_value(v: &Value) -> Result<(Filter, usize, usize), String> {
             match_path,
             whole_word: v.get("whole_word").and_then(|b| b.as_bool()).unwrap_or(false),
             exts,
-            all_of,
+            root,
+            all_of: str_array(v, "all_of"),
             any_of: str_array(v, "any_of"),
             none_of: str_array(v, "none_of"),
             excludes,
